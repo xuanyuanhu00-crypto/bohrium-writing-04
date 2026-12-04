@@ -15,7 +15,10 @@
 保留推荐: 正式发表版优先于预印本；字段完整（刊名+卷期页）优先。
 防误合并: 同作者同年但题名相似度 < 0.60 的条目明确记为 distinct（不合并）。
 
-输出: JSON 报告 {groups: [...], distinct_pairs: [...], entry_count: N}
+输出: JSON 报告 {groups: [...], distinct_pairs: [...], entry_count: N,
+duplicate_number_conflicts: [...]}。duplicate_number_conflicts 收录"同一编号
+对应多条不同内容"的重号条目——这不是可合并的重复文献，而是编号冲突，
+必须先修编号（renumber）再走合并流程。
 用法: python3 dedup.py <refs 文件> --out report.json
 """
 import argparse
@@ -97,6 +100,27 @@ def parse_bib(text):
     return entries
 
 
+def find_duplicate_numbers(entries):
+    """同一数字编号对应多条不同内容的条目 -> 编号冲突清单。"""
+    by_id = {}
+    for e in entries:
+        by_id.setdefault(e["id"], []).append(e)
+    conflicts = []
+    for num_id, members in sorted(by_id.items(), key=lambda kv: kv[0]):
+        texts = {norm_title(m["raw"]) for m in members}
+        if len(members) > 1 and len(texts) > 1:
+            conflicts.append(
+                {
+                    "id": num_id,
+                    "count": len(members),
+                    "entries": [m["raw"][:120] for m in members],
+                    "reason": "同一编号对应多条不同条目（编号冲突，非重复文献）；"
+                              "先修复编号再执行去重与合并，禁止按编号覆盖丢弃",
+                }
+            )
+    return conflicts
+
+
 def parse_lines(text):
     entries = []
     for line in text.splitlines():
@@ -144,6 +168,8 @@ def main():
         e["norm_title"] = norm_title(e["title"])
 
     parent = list(range(len(entries)))
+    group_dois = [{e["doi"]} if e["doi"] else set() for e in entries]
+    doi_conflicts = {}
 
     def find(x):
         while parent[x] != x:
@@ -151,8 +177,19 @@ def main():
             x = parent[x]
         return x
 
-    def union(a, b):
-        parent[find(a)] = find(b)
+    def union(a, b, label):
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return True
+        combined = group_dois[ra] | group_dois[rb]
+        if len(combined) > 1:
+            pair = tuple(sorted((a, b)))
+            doi_conflicts.setdefault(pair, {"a": entries[a]["id"], "b": entries[b]["id"],
+                                           "basis": label, "dois": sorted(combined), "need_confirm": True})
+            return False
+        parent[ra] = rb
+        group_dois[rb] = combined
+        return True
 
     basis = {}
     # 判据 1、2：DOI / 规范化题名精确匹配
@@ -163,8 +200,8 @@ def main():
             if not v:
                 continue
             if v in seen:
-                union(i, seen[v])
-                basis[tuple(sorted((i, seen[v])))] = label
+                if union(i, seen[v], label):
+                    basis[tuple(sorted((i, seen[v])))] = label
             else:
                 seen[v] = i
 
@@ -181,8 +218,8 @@ def main():
             ratio = difflib.SequenceMatcher(None, a["norm_title"], b["norm_title"]).ratio()
             same_sy = a["surname"] and a["surname"] == b["surname"] and a["year"] and a["year"] == b["year"]
             if same_sy and ratio >= 0.97:
-                union(i, j)
-                basis[tuple(sorted((i, j)))] = "fuzzy_surname_year"
+                if union(i, j, "fuzzy_surname_year"):
+                    basis[tuple(sorted((i, j)))] = "fuzzy_surname_year"
             elif same_sy and ratio >= 0.85:
                 fuzzy.append({"a": a["id"], "b": b["id"], "similarity": round(ratio, 3),
                               "basis": "fuzzy_surname_year", "need_confirm": True})
@@ -210,16 +247,22 @@ def main():
             }
         )
 
+    dup_conflicts = find_duplicate_numbers(entries)
+
     report = {
         "entry_count": len(entries),
         "groups": groups,
         "fuzzy_candidates_unmerged": fuzzy,
         "distinct_pairs": distinct_pairs,
+        "conflicting_dois_unmerged": list(doi_conflicts.values()),
+        "duplicate_number_conflicts": dup_conflicts,
     }
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     print(json.dumps({"status": "ok", "groups": len(groups),
-                      "need_confirm": len(fuzzy)}, ensure_ascii=False))
+                      "need_confirm": len(fuzzy) + len(doi_conflicts),
+                      "duplicate_number_conflicts": len(dup_conflicts)},
+                     ensure_ascii=False))
     return 0
 
 

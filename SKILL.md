@@ -37,7 +37,8 @@ description: 中文学术稿件的参考文献与引用管理。当任务涉及�
 | 脚本 | 用途 | 关键输出 |
 |-|-|-|
 | `scripts/renumber.py` | 按首次出现顺序重排 `[n]` 编号并同步文末列表；`--check` 仅体检不改写 | 改写稿、重排列表、`renumber-log.json`（old→new 映射、未引用条目、缺失条目） |
-| `scripts/dedup.py` | 文献去重：DOI 精确 → 规范化题名精确 → 同姓同年模糊匹配 | `dedup-report.json`：合并组、判据、推荐保留条目、需人工确认对 |
+| `scripts/dedup.py` | 文献去重：DOI 精确 → 规范化题名精确 → 同姓同年模糊匹配；题名相近但 DOI 不同的条目拒绝合并并记入 `conflicting_dois_unmerged` | `dedup-report.json`：合并组、判据、推荐保留条目、需人工确认对 |
+| `scripts/apply_merge.py` | 按 dedup 报告执行合并：被合并条目的正文引用重定向到保留条目（同一条目回链），文末列表删重；`need_confirm` 组须 `--approve` 显式确认；检测到重号（同一编号多条不同内容）时拒绝合并并以退出码 1 结束，不改写稿件 | `manuscript.merged.md` + `merge-log.json`（loser→survivor 映射、挂起组、重号拦截记录） |
 | `scripts/format_gbt7714.py` | BibTeX/RIS → GB/T 7714—2015 著录条目 | 格式化条目文件 + 字段缺失警告 |
 | `scripts/verify.py` | 经 Crossref 核验 DOI 真实性与题名/年份/刊名一致性；断网自动降级 | `verify-report.json`：verified / mismatch / not_found / no_doi / network_unavailable |
 
@@ -61,11 +62,17 @@ python3 $SKILL_DIR/scripts/renumber.py --check --manuscript <稿件> --out-dir /
 python3 $SKILL_DIR/scripts/dedup.py <文献库文件> --out /app/work/check/dedup-report.json
 ```
 记录：编号是否乱序/断号/重号、未引用条目、缺失条目、疑似重复组。
+**重号拦截**：参考文献出现"同一编号多条不同内容"时，`dedup.py` 报告的
+`duplicate_number_conflicts` 列出冲突条目，`renumber.py --check` 以非零退出；
+此状态下**禁止**执行合并或重排改写——按编号覆盖会静默丢失条目。
+先在稿件中人工修复编号，再重新体检。
 
 ### 阶段 2：按任务执行
 - **插入/定位**：依 `insertion-rules.md` 逐句扫描论断句（含具体数字、比较级、"表明/证明/优于"、方法引述等特征），将 `[n]` 插入被支撑句末尾标点之前；一句多引用 `[1,3]` 或 `[1-3]`；同一文献支撑多句时多处标注。插入来源必须来自给定文献库；库中无合适来源时在句末标注 `【待确认：该论断在文献库中无可用来源】`，**不编造条目**。
 - **重排**：运行 `renumber.py`（非 check 模式），产出改写稿、新列表与映射日志。
-- **去重**：依 `dedup.py` 报告与 `dedup-rules.md` 执行合并；每组在修改记录中写明合并判据（doi_exact / title_exact / fuzzy_surname_year）与保留理由；`need_confirm=true` 的对保持两条并标注待人工确认。合并后必须重跑 `renumber.py`。
+- 初检 `--check` 的退出码 1 表示有缺项、重号或首次出现顺序错误。先按日志修复。重号或悬空引用未处理时，重排命令只写报告，保留原稿继续核对。
+- **去重**：依 `dedup.py` 报告与 `dedup-rules.md` 判定合并组，每组在修改记录中写明合并判据（doi_exact / title_exact / fuzzy_surname_year）与保留理由；`need_confirm=true` 的对保持两条并标注待人工确认。判定后用 `apply_merge.py` 执行合并：被合并条目的正文引用全部重定向到保留条目（同一文献多处引用回链同一条目），文末列表删重；`need_confirm` 组只在 `--approve` 显式给出组序号时才合并。**合并后必须重跑 `renumber.py`**，使正文编号与列表按首次出现顺序重排。
+- `conflicting_dois_unmerged` 单独列出题名相近但 DOI 不同的条目，`apply_merge.py` 永不合并它们。核对版本与原始来源，挂起未确认的合并，保留各自的正文引用。
 - **转换**：`format_gbt7714.py` 生成条目；对照 `gbt7714-templates.md` 人工复核类型标识、卷期页、DOI、中英文作者格式；字段缺失按模板规则处理并在日志注明。
 - **核验**：`verify.py` 在线核验；`network_unavailable` 时改做离线检查（DOI 格式、年份合理性、条目内部一致性）并将状态如实记为离线未核验。
 
@@ -84,6 +91,7 @@ python3 $SKILL_DIR/scripts/dedup.py <文献库文件> --out /app/work/check/dedu
 | 文献库字段缺失（无年份/刊名/页码） | 按模板保留可得字段，日志注明缺失字段，不补造 |
 | DOI 解析失败 / 无网络 | 状态记 `network_unavailable` 或 `doi_not_found`，降级离线检查，不声称已核验 |
 | 条目歧义（疑似但不确定重复） | 保留两条 + `need_confirm` 标注，不强行合并 |
+| 参考文献重号（同号多条不同内容） | dedup 记入 `duplicate_number_conflicts`，apply_merge 拦截退出；先修编号再继续流程 |
 | 编号冲突（正文引号超出列表范围） | 记入 `missing_in_refs`，稿件中标注 `【待确认：引用 [n] 无对应条目】` |
 | 稿件格式不支持（加密 PDF、损坏文件） | result.json 记 `failed`/`partial`，说明具体文件与错误 |
 | 材料不足以下笔 | 保留原文，标注缺口，不新增材料外事实 |
