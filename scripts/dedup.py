@@ -170,6 +170,16 @@ def main():
     parent = list(range(len(entries)))
     group_dois = [{e["doi"]} if e["doi"] else set() for e in entries]
     doi_conflicts = {}
+    title_dois = {}
+    for entry in entries:
+        if entry["norm_title"] and entry["doi"]:
+            title_dois.setdefault(entry["norm_title"], set()).add(entry["doi"])
+    ambiguous_entries = {
+        i: {"id": entry["id"], "title": entry["title"],
+            "candidate_dois": sorted(title_dois[entry["norm_title"]]), "need_confirm": True}
+        for i, entry in enumerate(entries)
+        if not entry["doi"] and len(title_dois.get(entry["norm_title"], ())) > 1
+    }
 
     def find(x):
         while parent[x] != x:
@@ -181,6 +191,8 @@ def main():
         ra, rb = find(a), find(b)
         if ra == rb:
             return True
+        if a in ambiguous_entries or b in ambiguous_entries:
+            return False
         combined = group_dois[ra] | group_dois[rb]
         if len(combined) > 1:
             pair = tuple(sorted((a, b)))
@@ -255,12 +267,13 @@ def main():
         "fuzzy_candidates_unmerged": fuzzy,
         "distinct_pairs": distinct_pairs,
         "conflicting_dois_unmerged": list(doi_conflicts.values()),
+        "ambiguous_title_unmerged": list(ambiguous_entries.values()),
         "duplicate_number_conflicts": dup_conflicts,
     }
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     print(json.dumps({"status": "ok", "groups": len(groups),
-                      "need_confirm": len(fuzzy) + len(doi_conflicts),
+                      "need_confirm": len(fuzzy) + len(doi_conflicts) + len(ambiguous_entries),
                       "duplicate_number_conflicts": len(dup_conflicts)},
                      ensure_ascii=False))
     return 0
