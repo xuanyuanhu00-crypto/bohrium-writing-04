@@ -199,3 +199,70 @@ def test_need_confirm_group_not_merged_without_approval(tmp_path):
     log = load_json(work / "merge-log.json")
     assert log["redirect_loser_to_survivor"] == {}
     assert log["skipped_groups"], "need_confirm 组必须挂起并记录"
+def test_crossref_snapshot_separates_doi_resolution_metadata_and_version(tmp_path):
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
+    refs, snapshot, report = (tmp_path / name for name in ("refs.md", "crossref.json", "verify.json"))
+    refs.write_text("[1] Smith. Stable intervals for comparison[J]. Correct Journal, 2024. DOI: 10.1234/article\n"
+                    "[2] Smith. Stable intervals for comparison[J]. Wrong Journal, 2024. DOI: 10.1234/article\n"
+                    "[3] DOI: 10.1234/article\n", encoding="utf-8")
+    snapshot.write_text(json.dumps({"10.1234/article": {
+        "DOI": "10.1234/article", "title": ["Stable intervals for comparison"],
+        "container-title": ["Correct Journal"], "published-online": {"date-parts": [[2024]]},
+        "relation": {"has-preprint": [{"id-type": "doi", "id": "10.1234/preprint"}]},
+    }}), encoding="utf-8")
+    proc = subprocess.run([sys.executable, str(script), str(refs), "--crossref-records", str(snapshot), "--out", str(report)],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    rows = json.loads(report.read_text(encoding="utf-8"))["results"]
+    assert [row["status"] for row in rows] == ["verified", "metadata_mismatch", "doi_resolves_unchecked"]
+    assert rows[1]["checks"]["container"] == "mismatch"
+    assert rows[0]["version_links"] == [{"relation": "has-preprint", "doi": "10.1234/preprint"}]
+    assert rows[0]["metadata_source"] == "crossref_snapshot"
+
+
+def test_stale_dedup_report_cannot_redirect_a_reference_after_its_number_is_reused(tmp_path):
+    draft = tmp_path / "draft.md"
+    refs = tmp_path / "refs.md"
+    report = tmp_path / "dedup.json"
+    study = "Wang L. Effect of heating temperature[J]. Materials, 2024. DOI: 10.1234/temperature."
+    refs.write_text(f"[1] {study}\n[2] {study}\n", encoding="utf-8")
+    assert run_script("dedup.py", refs, "--out", report).returncode == 0
+    source = (f"# 正文\n\n讨论压力[2]。讨论温度[1]。\n\n## 参考文献\n[1] {study}\n"
+              "[2] Chen J. Effect of pressure[J]. Materials, 2025. DOI: 10.1234/pressure.\n")
+    draft.write_text(source, encoding="utf-8")
+    out = tmp_path / "out"
+    failure = run_script("apply_merge.py", "--manuscript", draft, "--dedup-report", report, "--out-dir", out)
+    assert failure.returncode == 1, failure.stderr
+    assert load_json(out / "merge-log.json")["status"] == "blocked_stale_dedup_report"
+    assert not (out / "manuscript.merged.md").exists()
+    assert draft.read_text(encoding="utf-8") == source
+    legacy = load_json(report)
+    del legacy["numbered_entries_sha256"]
+    report.write_text(json.dumps(legacy), encoding="utf-8")
+    assert run_script("apply_merge.py", "--manuscript", draft, "--dedup-report", report, "--out-dir", out).returncode == 1
+def test_final_markdown_evidence_uses_current_bibliography_and_actual_source(tmp_path):
+    from pathlib import Path
+    import json
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "audit_manuscript.py"
+    manuscript, ledger, report = (tmp_path / name for name in ("draft.md", "ledger.json", "report.json"))
+    manuscript.write_text("A reported a value[1].\n\n## References\n\n[1] Study A. DOI: 10.1000/a\n"
+                          "\n## Appendix\n\nThe value was checked[1].\n", encoding="utf-8")
+    source = tmp_path / "paper.txt"
+    source.write_text("DOI: 10.1000/\na\nThe value was measured with a comparator.\n", encoding="utf-8")
+    args = [sys.executable, str(script), "--manuscript", str(manuscript), "--output", str(report)]
+    subprocess.run(args, check=True)
+    points = json.loads(report.read_text(encoding="utf-8"))["citations"]
+    assert [point["line"] for point in points] == [1, 9]
+    rows = [{**point, "claim": point["text_before_marker"], "decision": "supported", "source": source.name,
+             "start_line": 3, "end_line": 3, "quote": "The value was measured with a comparator."} for point in points]
+    command = [*args, "--ledger", str(ledger), "--sources", str(tmp_path)]
+    ledger.write_text(json.dumps(rows), encoding="utf-8")
+    subprocess.run(command, check=True)
+    source.write_text("DOI: 10.1000/\nb\nThe value was measured with a comparator.\n", encoding="utf-8")
+    assert subprocess.run(command).returncode == 1
+    assert "cited DOI" in json.loads(report.read_text(encoding="utf-8"))["citations"][0]["issue"]

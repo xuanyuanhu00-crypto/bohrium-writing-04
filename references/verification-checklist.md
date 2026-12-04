@@ -2,10 +2,10 @@
 
 ## 1. 条目真实性核验（scripts/verify.py 辅助）
 
-- 有 DOI：Crossref 比对题名（规范化相似度 ≥ 0.8）、年份（±1 年）、载体名；不一致 → `metadata_mismatch`，人工复核后决定更正条目或标注。
-- DOI 返回 404 → `doi_not_found`，高度疑似编造条目，条目首标注 `【待确认：DOI 无法解析】`。
+- 有 DOI：Crossref 逐项比对登记 DOI、题名、年份和载体。题名规范化相似度低于 0.90、年份未命中登记年份或刊名与登记全称及简称均不同，都会报告 `metadata_mismatch`，交由人工复核。只有 DOI 可查时，按 `doi_resolves_unchecked` 继续核对题名。
+- Crossref 返回 404 → `doi_not_found`。先检查 DOI 拼写，再尝试 DOI 落地页或其他登记机构，记录实际查到的范围。
 - 无 DOI → `no_doi`：核对作者、年份、刊名、卷期页是否自洽；允许存在但写入 uncertainty。
-- 断网 → 全表 `network_unavailable`，只做离线检查（DOI 形态、年份 1900–2026、字段自洽），结果中明确"未经在线核验"。
+- 断网 → 未查询的条目记 `network_unavailable`。有保存的 Crossref 登记记录可用 `--crossref-records` 逐项复验，报告注明快照来源。遇到明确的版本链接保留关系和各自 DOI，正文回查实际被引版本。
 - **禁止**凭空生成"已核验"结论；编造条目一经检出，不静默删除，保留并标注、写入报告。
 
 ## 2. 正文—文献逐句一致性
@@ -34,3 +34,6 @@
 | 引用点映射 | 稿件位置（节/句摘录）→ 条目新编号 → 匹配依据（doi/题名/摘要要点） |
 | 改动记录 | 类型（插入/删除/重排/合并/改格式）→ 改前 → 改后 → 理由 |
 | 快照指针 | 原始稿件与文献库在 /app/work/snapshot/ 的路径 |
+### Markdown 终稿与证据表
+
+用 `audit_manuscript.py` 从最后一次编号重排后的稿件生成位置清单。台账是 JSON 数组，每条行列编号对应原清单的 `line`、`column`、`number` 和 `reference_key`。后者优先使用当前书目 DOI。每条另记 `claim`（引文前的完整论断后缀）、`decision`、`source`、`start_line`、`end_line`、`quote`。`source` 是所核版本的文本相对路径，行号从 1 开始。判断不充分时写 `pending` 并在成品列出原因。附录引用与正文一样核对。稿件改行、改编号或换版本后重建清单。

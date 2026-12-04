@@ -40,7 +40,7 @@ description: 中文学术稿件的参考文献与引用管理。当任务涉及�
 | `scripts/dedup.py` | 文献去重：DOI 精确 → 规范化题名精确 → 同姓同年模糊匹配；题名相近但 DOI 不同的条目拒绝合并并记入 `conflicting_dois_unmerged` | `dedup-report.json`：合并组、判据、推荐保留条目、需人工确认对 |
 | `scripts/apply_merge.py` | 按 dedup 报告执行合并：被合并条目的正文引用重定向到保留条目（同一条目回链），文末列表删重；`need_confirm` 组须 `--approve` 显式确认；检测到重号（同一编号多条不同内容）时拒绝合并并以退出码 1 结束，不改写稿件 | `manuscript.merged.md` + `merge-log.json`（loser→survivor 映射、挂起组、重号拦截记录） |
 | `scripts/format_gbt7714.py` | BibTeX/RIS → GB/T 7714—2015 著录条目 | 格式化条目文件 + 字段缺失警告 |
-| `scripts/verify.py` | 经 Crossref 核验 DOI 真实性与题名/年份/刊名一致性；断网自动降级 | `verify-report.json`：verified / mismatch / not_found / no_doi / network_unavailable |
+| `scripts/verify.py` | 经 Crossref 逐项比较 DOI、题名、年份和载体，记录明确登记的版本关系 | `verify-report.json`，含题录检查结果、来源和版本关系 |
 
 规则文档（执行前先读对应一篇）：
 
@@ -68,13 +68,15 @@ python3 $SKILL_DIR/scripts/dedup.py <文献库文件> --out /app/work/check/dedu
 先在稿件中人工修复编号，再重新体检。
 
 ### 阶段 2：按任务执行
+- 先核对任务点名的引文、重复项和格式。把每处关键论断绑定到能支持它的原句与页段；另记录 DOI、题名和版本的身份核对。仅拿到题录时标明核对范围，保留正文支持待确认项。
 - **插入/定位**：依 `insertion-rules.md` 逐句扫描论断句（含具体数字、比较级、"表明/证明/优于"、方法引述等特征），将 `[n]` 插入被支撑句末尾标点之前；一句多引用 `[1,3]` 或 `[1-3]`；同一文献支撑多句时多处标注。插入来源必须来自给定文献库；库中无合适来源时在句末标注 `【待确认：该论断在文献库中无可用来源】`，**不编造条目**。
 - **重排**：运行 `renumber.py`（非 check 模式），产出改写稿、新列表与映射日志。
 - 初检 `--check` 的退出码 1 表示有缺项、重号或首次出现顺序错误。先按日志修复。重号或悬空引用未处理时，重排命令只写报告，保留原稿继续核对。
 - **去重**：依 `dedup.py` 报告与 `dedup-rules.md` 判定合并组，每组在修改记录中写明合并判据（doi_exact / title_exact / fuzzy_surname_year）与保留理由；`need_confirm=true` 的对保持两条并标注待人工确认。判定后用 `apply_merge.py` 执行合并：被合并条目的正文引用全部重定向到保留条目（同一文献多处引用回链同一条目），文末列表删重；`need_confirm` 组只在 `--approve` 显式给出组序号时才合并。**合并后必须重跑 `renumber.py`**，使正文编号与列表按首次出现顺序重排。
 - `conflicting_dois_unmerged` 单独列出题名相近但 DOI 不同的条目，`apply_merge.py` 永不合并它们。核对版本与原始来源，挂起未确认的合并，保留各自的正文引用。
+- 用当前稿件的编号文献表产生合并报告。装配时复核题录指纹和每个拟执行的合并组；如果中途换过文献、改过编号或报告与文献表无法复现，日志会拦截并要求重跑去重。合并成功后再重排，在最终稿核对正文和附录的实际引用去向。
 - **转换**：`format_gbt7714.py` 生成条目；对照 `gbt7714-templates.md` 人工复核类型标识、卷期页、DOI、中英文作者格式；字段缺失按模板规则处理并在日志注明。
-- **核验**：`verify.py` 在线核验；`network_unavailable` 时改做离线检查（DOI 格式、年份合理性、条目内部一致性）并将状态如实记为离线未核验。
+- **核验**：`verify.py` 在线核验。`doi_resolves_unchecked` 表示 DOI 能解析且本地题名未能提取，需要补核；`metadata_mismatch` 和 `metadata_incomplete` 逐项回看题录。`network_unavailable` 时保留未核验状态，可用 `--crossref-records` 复跑已有的登记记录快照，注明是快照。若显示 `version_links`，先查清稿件实际引用的是哪一版本，保留不同 DOI 的版本关系。正文的论断仍须回到被引版本的具体位置核实。
 
 ### 阶段 3：正文—文献一致性核对
 依 `verification-checklist.md` 对每个引用点逐句判定：论断主题与被引文献主题、结论是否匹配；不匹配或证据不足的句子在稿件中以 `【来源不足：…】` 标注，并写入 result.json 的 uncertainty。
@@ -83,6 +85,7 @@ python3 $SKILL_DIR/scripts/dedup.py <文献库文件> --out /app/work/check/dedu
 1. 写出最终稿件、参考文献列表、`fact-source-mapping.md`（每处引用点：正文句子 → 条目编号 → 匹配依据；每处改动：改前 → 改后 → 理由）。
 2. 更新 `result.json`：`status` 取 `success / partial / failed`，`partial` 必须写明未完成项与原因；附 `change_records`、`uncertainty`、`sources`。
 3. 终检：重跑 `renumber.py --check` 应无断号重号；`dedup.py` 应无确定重复组；所有 `【待确认】` 均已进入 uncertainty。
+4. Markdown 成稿如要求逐项论断核验，运行 `scripts/audit_manuscript.py --manuscript <成稿> --output <引用位置.json>`，再逐处核对原文。复跑时加 `--ledger <证据数组.json> --sources <可回查的UTF-8源文本目录>`。引用位置、文末条目身份和引文必须一起通过。`decision: supported` 由阅读原文的判断填入。词句出现本身不足以说明语义支持，材料仅有题录时保留待核。
 
 ## 五、异常处理
 

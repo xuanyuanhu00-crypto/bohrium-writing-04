@@ -1,145 +1,156 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""verify.py — 参考文献真实性与元数据核验。
+"""Compare local bibliography entries with Crossref metadata, with per-field results."""
 
-对每条含 DOI 的条目查询 Crossref（api.crossref.org），比对题名相似度、
-年份（±1）、载体名称；无 DOI 条目标记 no_doi；网络不可用时自动降级为
-离线检查（DOI 形态、年份合理性），状态记 network_unavailable，不声称已核验。
-
-用法: python3 verify.py <refs 文件(.md/.txt/.bib)> --out verify-report.json
-状态取值: verified / metadata_mismatch / doi_not_found / no_doi /
-          network_unavailable / offline_checked
-"""
 import argparse
+from collections import Counter
+from datetime import date
 import difflib
 import json
+from pathlib import Path
 import re
-import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
-DOI_RE = re.compile(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+")
-YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
-
-
-def norm(t):
-    return re.sub(r"[^0-9a-z一-鿿]", "", (t or "").lower())
-
-
-def norm_doi(d):
-    return d.strip().lower().rstrip(".,;。，；").replace("https://doi.org/", "").replace("http://doi.org/", "")
+from dedup import DOI_RE, YEAR_RE, norm_doi, norm_title, parse_bib
 
 
 def crossref(doi, timeout=15):
     url = "https://api.crossref.org/works/" + urllib.parse.quote(doi)
-    req = urllib.request.Request(url, headers={"User-Agent": "ref-citation-skill/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)["message"]
+    request = urllib.request.Request(url, headers={"User-Agent": "ref-citation-skill/1.1"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)["message"]
 
 
 def extract_entries(text):
-    """每行一条 [n] 或 BibTeX；提取 id、doi、year、原始文本。"""
+    if re.search(r"@\w+\s*\{", text):
+        return parse_bib(text)
     entries = []
-    if "@" in text and re.search(r"@\w+\s*\{", text):
-        for m in re.finditer(r"@(\w+)\s*\{\s*([^,]+)\s*,", text):
-            i, depth = m.end(), 1
-            while i < len(text) and depth:
-                depth += {"{": 1, "}": -1}.get(text[i], 0)
-                i += 1
-            raw = text[m.start() : i]
-            doi = DOI_RE.search(raw)
-            year = YEAR_RE.search(raw)
-            tm = re.search(r"title\s*=\s*[{\"](.+?)[}\"]\s*[,}]", raw, re.S)
-            entries.append({"id": m.group(2).strip(), "doi": norm_doi(doi.group(0)) if doi else "",
-                            "year": year.group(0) if year else "",
-                            "title": tm.group(1) if tm else "", "raw": " ".join(raw.split())})
-    else:
-        for line in text.splitlines():
-            m = re.match(r"^\s*\[(\d+)\]\s*(.*)$", line)
-            if not m:
-                continue
-            raw = m.group(2)
-            doi = DOI_RE.search(raw)
-            year = YEAR_RE.search(raw)
-            entries.append({"id": m.group(1), "doi": norm_doi(doi.group(0)) if doi else "",
-                            "year": year.group(0) if year else "", "title": "",
-                            "raw": raw.strip()})
+    for line in text.splitlines():
+        marker = re.match(r"^\s*\[(\d+)\]\s*(.*)$", line)
+        if not marker:
+            continue
+        raw = marker[2]
+        typed = re.search(r"\.\s+(.+?)\s*\[[A-Z]+(?:/[A-Z]+)?\]\s*\.\s*(.*)", raw)
+        doi = DOI_RE.search(raw)
+        year = YEAR_RE.search(typed[2] if typed else raw)
+        venue = re.match(r"(.+?)[,，]\s*(?:19|20)\d{2}\b", typed[2]) if typed else None
+        entries.append({"id": marker[1], "raw": raw, "doi": norm_doi(doi[0]) if doi else "",
+                        "year": year[0] if year else "", "title": typed[1] if typed else "",
+                        "container": venue[1].strip() if venue else ""})
     return entries
 
 
-def offline_check(e, problems):
-    if e["doi"] and not DOI_RE.fullmatch(e["doi"]):
-        problems.append("DOI 形态异常")
-    if e["year"]:
-        y = int(e["year"])
-        if y < 1900 or y > 2026:
-            problems.append("年份超出合理范围")
-    return problems
+def yearly_values(message):
+    years = set()
+    for key in ("published-print", "published-online", "published", "issued"):
+        dates = (message.get(key) or {}).get("date-parts", [])
+        if dates and dates[0] and type(dates[0][0]) is int:
+            years.add(dates[0][0])
+    return sorted(years)
+
+
+def verify_metadata(entry, message):
+    titles = list(message.get("title") or [])
+    if titles:
+        titles.extend(f"{titles[0]}: {subtitle}" for subtitle in message.get("subtitle", []))
+    containers = (message.get("container-title") or []) + (message.get("short-container-title") or [])
+    years = yearly_values(message)
+    remote_doi = norm_doi(message.get("DOI"))
+    checks = {"doi": "match" if remote_doi == entry["doi"] else "mismatch"}
+    for field, candidates in (("title", titles), ("container", containers), ("year", years)):
+        local = entry.get(field, "")
+        if not local:
+            checks[field] = "not_supplied"
+        elif not candidates:
+            checks[field] = "not_in_registry"
+        elif field == "year":
+            checks[field] = "match" if local.isdigit() and int(local) in candidates else "mismatch"
+        elif field == "title":
+            checks[field] = "match" if any(difflib.SequenceMatcher(None, norm_title(local), norm_title(value))
+                                             .ratio() >= 0.90 for value in candidates) else "mismatch"
+        else:
+            checks[field] = "match" if norm_title(local) in {norm_title(value) for value in candidates} else "mismatch"
+
+    relations = message.get("relation") or {}
+    versions = [{"relation": key, "doi": norm_doi(item["id"])}
+                for key in ("is-preprint-of", "has-preprint", "is-version-of", "has-version")
+                for item in relations.get(key, []) if item.get("id-type") == "doi" and item.get("id")]
+    if "mismatch" in checks.values():
+        status = "metadata_mismatch"
+    elif checks["title"] == "not_supplied":
+        status = "doi_resolves_unchecked"
+    elif "not_in_registry" in checks.values():
+        status = "metadata_incomplete"
+    else:
+        status = "verified"
+    return {"status": status, "checks": checks, "version_links": versions,
+            "crossref": {"title": titles[0] if titles else "", "years": years,
+                         "containers": containers, "type": message.get("type")}}
+
+
+def check_entries(entries, records=None):
+    results, cache = [], {}
+    online = records is None
+    for entry in entries:
+        doi = entry["doi"]
+        result = {"id": entry["id"], "doi": doi, "detail": []}
+        if entry.get("year") and (not entry["year"].isdigit() or not 1900 <= int(entry["year"]) <= date.today().year + 1):
+            result["detail"].append("年份待核实")
+        if not doi:
+            result["status"] = "no_doi"
+        elif not DOI_RE.fullmatch(doi):
+            result["status"] = "invalid_doi"
+        else:
+            if doi not in cache:
+                if records is not None:
+                    cache[doi] = (records.get(doi), "snapshot_missing")
+                elif not online:
+                    cache[doi] = (None, "network_unavailable")
+                else:
+                    try:
+                        cache[doi] = (crossref(doi), None)
+                    except urllib.error.HTTPError as error:
+                        cache[doi] = (None, "doi_not_found" if error.code == 404 else "registry_error")
+                    except (OSError, ValueError, KeyError):
+                        online = False
+                        cache[doi] = (None, "network_unavailable")
+            message, failure = cache[doi]
+            if message is None:
+                result["status"] = failure
+            elif not isinstance(message, dict):
+                result["status"] = "registry_error"
+            else:
+                result.update(verify_metadata(entry, message))
+                result["metadata_source"] = "crossref_snapshot" if records is not None else "crossref_live"
+        results.append(result)
+    return {"summary": dict(Counter(row["status"] for row in results)), "online": online, "results": results}
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("refs")
-    ap.add_argument("--out", required=True)
-    args = ap.parse_args()
-
-    with open(args.refs, encoding="utf-8") as f:
-        entries = extract_entries(f.read())
-
-    results, online = [], True
-    for e in entries:
-        rec = {"id": e["id"], "doi": e["doi"], "status": "", "detail": []}
-        if not e["doi"]:
-            rec["status"] = "no_doi"
-            offline_check(e, rec["detail"])
-            results.append(rec)
-            continue
-        if online:
-            try:
-                msg = crossref(e["doi"])
-                cr_title = " ".join((msg.get("title") or [""])[0].split())
-                cr_year = ""
-                for k in ("published-print", "published-online", "issued"):
-                    parts = (msg.get(k) or {}).get("date-parts")
-                    if parts and parts[0]:
-                        cr_year = str(parts[0][0])
-                        break
-                cr_container = " ".join((msg.get("container-title") or [""]))
-                ok = True
-                if e["title"]:
-                    sim = difflib.SequenceMatcher(None, norm(e["title"]), norm(cr_title)).ratio()
-                    if sim < 0.8:
-                        ok = False
-                        rec["detail"].append("题名与 Crossref 记录不一致(相似度%.2f): %s" % (sim, cr_title))
-                if e["year"] and cr_year and abs(int(e["year"]) - int(cr_year)) > 1:
-                    ok = False
-                    rec["detail"].append("年份不一致: 条目 %s vs Crossref %s" % (e["year"], cr_year))
-                rec["crossref"] = {"title": cr_title, "year": cr_year, "container": cr_container}
-                rec["status"] = "verified" if ok else "metadata_mismatch"
-            except urllib.error.HTTPError as ex:
-                if ex.code == 404:
-                    rec["status"] = "doi_not_found"
-                else:
-                    online = False
-                    rec["status"] = "network_unavailable"
-            except Exception:
-                online = False
-                rec["status"] = "network_unavailable"
-        else:
-            rec["status"] = "network_unavailable"
-        if rec["status"] in ("no_doi", "network_unavailable"):
-            pass
-        results.append(rec)
-
-    summary = {}
-    for r in results:
-        summary[r["status"]] = summary.get(r["status"], 0) + 1
-    report = {"summary": summary, "online": online, "results": results}
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
-    print(json.dumps({"status": "ok", "summary": summary}, ensure_ascii=False))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("refs", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--crossref-records", type=Path, help="offline JSON object of DOI to saved Crossref message")
+    args = parser.parse_args()
+    if args.out.resolve() in {path.resolve() for path in (args.refs, args.crossref_records) if path}:
+        parser.error("--out must differ from every input")
+    try:
+        entries = extract_entries(args.refs.read_text(encoding="utf-8-sig"))
+        records = None
+        if args.crossref_records:
+            records = json.loads(args.crossref_records.read_text(encoding="utf-8-sig"))
+            if not isinstance(records, dict):
+                raise ValueError("Crossref records must be a DOI-to-message object")
+            records = {norm_doi(key): value for key, value in records.items()}
+        result = check_entries(entries, records)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except (OSError, TypeError, ValueError) as error:
+        parser.exit(2, f"Could not verify references: {error}\n")
+    print(json.dumps({"summary": result["summary"]}, ensure_ascii=False))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

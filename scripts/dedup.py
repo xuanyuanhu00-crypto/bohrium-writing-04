@@ -23,7 +23,9 @@ duplicate_number_conflicts: [...]}。duplicate_number_conflicts 收录"同一编
 """
 import argparse
 import difflib
+from hashlib import sha256
 import json
+from pathlib import Path
 import re
 import sys
 
@@ -91,6 +93,7 @@ def parse_bib(text):
                 "doi": norm_doi(fields.get("doi", "")),
                 "year": (fields.get("year") or "")[:4],
                 "title": re.sub(r"[{}]", "", fields.get("title", "")),
+                "container": fields.get("journal") or fields.get("journaltitle") or fields.get("booktitle") or "",
                 "surname": first_surname(fields.get("author", "")),
                 "preprint": etype == "misc" and ("eprint" in fields or "arxiv" in raw.lower())
                 or "arxiv" in (fields.get("journal", "") + fields.get("note", "")).lower(),
@@ -122,12 +125,16 @@ def find_duplicate_numbers(entries):
 
 
 def parse_lines(text):
-    entries = []
+    numbered = []
     for line in text.splitlines():
         m = re.match(r"^\s*\[(\d+)\]\s*(.*)$", line)
-        if not m:
-            continue
-        raw = m.group(2).strip()
+        if m:
+            numbered.append((str(int(m[1])), [m[2].strip()]))
+        elif numbered and line.strip():
+            numbered[-1][1].append(line.strip())
+    entries = []
+    for number, parts in numbered:
+        raw = " ".join(parts)
         doi = DOI_RE.search(raw)
         year = YEAR_RE.search(raw)
         # 题名启发式：作者段（到第一个 ". "）之后到类型标识或刊名之前
@@ -136,7 +143,7 @@ def parse_lines(text):
         surname = re.split(r"[,，.]", raw)[0].strip().lower()
         entries.append(
             {
-                "id": m.group(1),
+                "id": number,
                 "raw": raw,
                 "doi": norm_doi(doi.group(0)) if doi else "",
                 "year": year.group(0) if year else "",
@@ -154,16 +161,12 @@ def pick_survivor(members):
     return scored[0]["id"]
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("refs")
-    ap.add_argument("--out", required=True)
-    args = ap.parse_args()
+def numbered_fingerprint(entries):
+    numbered = sorted((entry["id"], " ".join(entry["raw"].split())) for entry in entries)
+    return sha256(json.dumps(numbered, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
-    with open(args.refs, encoding="utf-8") as f:
-        text = f.read()
-    entries = parse_bib(text) if "@" in text else parse_lines(text)
 
+def analyze(entries):
     for e in entries:
         e["norm_title"] = norm_title(e["title"])
 
@@ -261,7 +264,7 @@ def main():
 
     dup_conflicts = find_duplicate_numbers(entries)
 
-    report = {
+    return {
         "entry_count": len(entries),
         "groups": groups,
         "fuzzy_candidates_unmerged": fuzzy,
@@ -270,11 +273,27 @@ def main():
         "ambiguous_title_unmerged": list(ambiguous_entries.values()),
         "duplicate_number_conflicts": dup_conflicts,
     }
-    with open(args.out, "w", encoding="utf-8") as f:
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("refs", type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    args = ap.parse_args()
+    if args.refs.resolve() == args.out.resolve():
+        ap.error("--out must differ from the reference input")
+    text = args.refs.read_text(encoding="utf-8-sig")
+    bib = bool(re.search(r"^\s*@\w+\s*\{", text, re.M))
+    entries = parse_bib(text) if bib else parse_lines(text)
+    report = analyze(entries)
+    if not bib:
+        report["numbered_entries_sha256"] = numbered_fingerprint(entries)
+    with args.out.open("w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
-    print(json.dumps({"status": "ok", "groups": len(groups),
-                      "need_confirm": len(fuzzy) + len(doi_conflicts) + len(ambiguous_entries),
-                      "duplicate_number_conflicts": len(dup_conflicts)},
+    confirm = sum(len(report[key]) for key in ("fuzzy_candidates_unmerged", "conflicting_dois_unmerged",
+                                              "ambiguous_title_unmerged"))
+    print(json.dumps({"status": "ok", "groups": len(report["groups"]), "need_confirm": confirm,
+                      "duplicate_number_conflicts": len(report["duplicate_number_conflicts"])},
                      ensure_ascii=False))
     return 0
 

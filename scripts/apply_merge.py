@@ -26,10 +26,12 @@ import argparse
 from collections import Counter
 import json
 import os
+from pathlib import Path
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import renumber  # noqa: E402  (MARKER_RE / split_manuscript / parse_entries / parse_marker / compress)
+from dedup import analyze, numbered_fingerprint, parse_lines
 
 
 def find_duplicate_numbers(entry_order, entries):
@@ -94,6 +96,26 @@ def rewrite_markers(text, redirect):
     return renumber.MARKER_RE.sub(repl, text)
 
 
+def check_report(report, current, applied):
+    fingerprint = report.get("numbered_entries_sha256")
+    if fingerprint is not None and fingerprint != numbered_fingerprint(current):
+        return "去重报告对应的编号或题录文本已变化，请对当前文稿的文献表重跑去重。"
+    if not applied:
+        return None
+    live_groups = analyze(current)["groups"]
+
+    def signature(group):
+        return (str(group.get("survivor")), tuple(sorted(group.get("basis", []))),
+                group.get("need_confirm"), tuple(sorted(json.dumps(member, sort_keys=True, ensure_ascii=False)
+                                                       for member in group.get("members", []))))
+
+    available = {signature(group) for group in live_groups}
+    requested = [signature(report["groups"][item["group_index"]]) for item in applied]
+    if len(requested) != len(set(requested)) or any(group not in available for group in requested):
+        return "当前题录无法复现报告中要执行的合并组，请重跑去重并复核。"
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description="按 dedup 报告合并条目并同步正文引用")
     ap.add_argument("--manuscript", required=True)
@@ -103,6 +125,10 @@ def main():
                     help="逗号分隔的组序号，确认合并 need_confirm 组")
     ap.add_argument("--refs-heading", default=None)
     args = ap.parse_args()
+
+    inputs = {Path(path).resolve() for path in (args.manuscript, args.dedup_report)}
+    if any((Path(args.out_dir) / name).resolve() in inputs for name in ("merge-log.json", "manuscript.merged.md")):
+        ap.error("合并稿和日志路径不得覆盖输入")
 
     approve = {int(x) for x in args.approve.split(",") if x.strip()}
     with open(args.manuscript, encoding="utf-8-sig") as f:
@@ -135,6 +161,15 @@ def main():
         print(json.dumps({"status": "blocked",
                           "reason": "duplicate_number_conflicts",
                           "conflicts": dup_conflicts}, ensure_ascii=False))
+        return 1
+
+    report_issue = check_report(report, parse_lines(refs_text), applied)
+    if report_issue:
+        os.makedirs(args.out_dir, exist_ok=True)
+        log = {"status": "blocked_stale_dedup_report", "reason": report_issue}
+        with open(os.path.join(args.out_dir, "merge-log.json"), "w", encoding="utf-8") as f:
+            json.dump(log, f, ensure_ascii=False, indent=2)
+        print(json.dumps(log, ensure_ascii=False))
         return 1
 
     new_body = rewrite_markers(body, redirect)
